@@ -139,6 +139,21 @@ def test_geometry_change_remaps_radial_weights(library):
     np.testing.assert_allclose((d.radial.weights*d.radial.volumes).sum(axis=0),d.core.axial_volumes)
 
 
+def test_tabulated_heating_scales_radius_and_preserves_importance(library):
+    core = CoreGeometry(mesh(volumes=(1, 2, 3)))
+    config = {**CONFIG, 'type': 'tabulated',
+              'heating_profile': [[.25, 1.], [1., .8], [2., .4]]}
+    shape = RadialShape(core, library, config)
+    expected = np.array([.4, 1., .4])
+    expected /= np.average(expected, weights=[1, 2, 3])
+    np.testing.assert_allclose(shape.weights[:, 0], expected)
+    np.testing.assert_allclose(shape.profile[0], [0., .125, .5, 1.])
+    np.testing.assert_allclose((shape.weights * shape.volumes).sum(axis=0), core.axial_volumes)
+    np.testing.assert_array_equal(shape.importance, RadialShape(core, library, CONFIG).importance)
+    with pytest.raises(ValueError, match='increasing nonnegative radii'):
+        RadialShape(core, library, {**config, 'heating_profile': [[1., 1.], [1., .4]]})
+
+
 def test_cosine_endpoints_monotonicity_and_conservation(library):
     config={**CONFIG,'type':'cosine','peak':1.3,'edge':.6}
     # Three radii are needed to fit the mean without changing either endpoint.

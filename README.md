@@ -245,7 +245,20 @@ table, sample matching errors, and corrected temperature-feedback plots under
 
 ### Fixed MPACT radial heating shape
 
-Both PSAR JSON inputs enable `neutronics.radial_shape`. The extracted MPACT option is:
+Both coupled PSAR inputs use `neutronics.radial_shape.type = "tabulated"`.
+Their `heating_profile` lists pairs of source radius in meters and relative
+heating per unit fuel volume. The table comes from the 87 ordinary MPACT fuel
+channels at 873.15 K. Each channel combines its four MPACT tiles over the
+lattice planes, and the table averages channels at the same radius. Heating
+is interpolated linearly after scaling the outermost MPACT channel radius
+to the outermost SYTH channel radius. The first value extends to the axis.
+MPACT adjoint importance still uses physical radius and the same reference
+temperature and assembly pitches.
+
+The driver reads the radial profile embedded in the HDF5 input. Regenerate the
+HDF5 files after editing the JSON profiles before starting either run.
+
+Select `mpact_radius` to use the whole-vessel MPACT heating profile:
 
 ```json
 "radial_shape": {
@@ -294,8 +307,8 @@ be run separately to assess the resulting channel temperatures.
 
 ### Smooth cosine radial heating
 
-The PSAR inputs currently select `"type": "cosine"` with `"peak": 1.3` and
-`"edge": 0.6`, retaining the same `reference_temperature` and
+Select `"type": "cosine"` with `"peak": 1.3` and
+`"edge": 0.6` to use a smooth profile with the same `reference_temperature` and
 `assembly_pitch_m` entries. This changes heating only; the MPACT radial adjoint
 importance profile and all-channel feedback projections are retained.
 

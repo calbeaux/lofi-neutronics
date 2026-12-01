@@ -75,8 +75,8 @@ class RadialShape:
     def __init__(self, core, library, config):
         if library is None:
             raise ValueError('radial_shape requires an MPACT library.')
-        if not isinstance(config,dict) or config.get('type') not in {'mpact_radius','cosine'}:
-            raise ValueError('radial_shape.type must be mpact_radius or cosine.')
+        if not isinstance(config, dict) or config.get('type') not in {'mpact_radius', 'cosine', 'tabulated'}:
+            raise ValueError('radial_shape.type must be mpact_radius, cosine, or tabulated.')
         if any(n.bounds is None for n in core.nodes):
             raise ValueError('Radial mapping requires channel bounds.')
         self.reference_temperature = float(config['reference_temperature'])
@@ -115,6 +115,22 @@ class RadialShape:
             plot_r = np.linspace(0,radius,201)
             self.profile = (plot_r, heating(self.cosine_exponent,plot_r/radius),
                             np.interp(plot_r,r,j),radius)
+        elif config['type'] == 'tabulated':
+            table = np.asarray(config.get('heating_profile'), dtype=float)
+            if (table.ndim != 2 or table.shape[1] != 2 or len(table) < 2
+                    or not np.isfinite(table).all() or table[0, 0] < 0
+                    or np.any(np.diff(table[:, 0]) <= 0) or np.any(table[:, 1] <= 0)):
+                raise ValueError('heating_profile must contain increasing nonnegative radii and positive heating values.')
+            source_radii, heating = table.T
+            radius = float(self.radii.max())
+            if radius <= 0:
+                raise ValueError('Tabulated heating requires channels at distinct radii.')
+            mapped_radii = source_radii / source_radii[-1] * radius
+            # Extend the innermost measured heating to the axis.
+            raw = np.interp(self.radii, mapped_radii, heating)
+            plot_r = np.unique(np.r_[0., mapped_radii])
+            self.profile = (plot_r, np.interp(plot_r, mapped_radii, heating),
+                            np.interp(plot_r, r, j), radius)
         denominator = (raw[:,None]*self.volumes).sum(axis=0)
         if np.any(denominator<=0) or np.any(self.importance.sum(axis=0)<=0):
             raise ValueError('Radial weights have zero normalization.')
