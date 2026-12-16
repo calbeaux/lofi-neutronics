@@ -360,8 +360,9 @@ class MMSDiffusion(CustomXSDiffusion):
         self._mms_time = 0.0
         self.source_fn = lambda t: np.zeros(2 * n)
 
-    def set_up_matrix(self, k=1.0):
-        matrix_a, vector_b, vector_f = super().set_up_matrix(k=k)
+    def set_up_matrix(self, k=1.0, *, implicit_fission=False):
+        matrix_a, vector_b, vector_f = super().set_up_matrix(
+            k=k, implicit_fission=implicit_fission)
         return matrix_a, vector_b + self.source_fn(self._mms_time), vector_f
 
 
@@ -467,10 +468,6 @@ def _run_mms_transient(scheme, dt, n_steps, nodes, fast_xs, th_xs, Bf, Bt, slab_
     source at the *new* time level each step (evaluating at t_n instead of
     t_{n+1} silently drops BDF2 to 1st order — confirmed empirically).
 
-    _relax is set to 0 because, with nu_f=0, vector_b no longer depends on
-    the flux being solved for, so the Picard loop's fixed point is reached
-    in a single substitution (no damping needed) — measured bit-identical to
-    the default relax=0.55, just far fewer iterations.
     """
     d = MMSDiffusion(nodes, fast_xs, th_xs)
     d.source_fn = lambda t: _mms_source_vector(
@@ -482,8 +479,6 @@ def _run_mms_transient(scheme, dt, n_steps, nodes, fast_xs, th_xs, Bf, Bt, slab_
 
     state = State({"time_duration": dt, "time_step": dt, "scheme": scheme})
     tr = d.set_solver_method(state)
-    tr._relax = 0.0
-
     if scheme == "bdf2":
         # update_old_variable_array() rolls history then overwrites slot 0
         # with the current flux, so pre-roll slot 0 becomes post-roll slot 1
