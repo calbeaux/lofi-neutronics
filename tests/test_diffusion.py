@@ -410,14 +410,34 @@ class TestTransient:
         _, k = _ss_flux_and_keff(n, L, fast_xs, th_xs)
         assert abs(k - 1.0) < 1e-4, f"Critical XS gave k_eff = {k:.6f} (expected 1.0)"
 
+    def test_near_critical_step_satisfies_implicit_balance(self):
+        n, length = 16, 200.0
+        fast_xs, th_xs = _make_critical_xs(n, length)
+        beta = 0.006
+        diffusion, _ = _make_diffusion(n, length, beta=beta, fast_xs=fast_xs, th_xs=th_xs)
+        diffusion._precursor_source[:] = 1e7
+        _, k = _exact_critical_flux(n, length, fast_xs, th_xs)
+        diffusion.k_eff = k * (1 - beta)
+        previous_flux = diffusion.flux.copy()
+        dt = 0.05
+        solver = diffusion.set_solver_method(State({"time_duration": dt, "time_step": dt, "scheme": "bdf1"}))
+        solver.solve()
+
+        # Rebuild the explicit source at the solved flux to check the original
+        # balance, including prompt fission, delayed emissions, and the BDF term.
+        spatial, source, _ = diffusion.set_up_matrix(k=diffusion.k_eff)
+        mass = np.repeat([length / n / fast_xs.velocity, length / n / th_xs.velocity], n)
+        balance = spatial @ diffusion.flux + mass * (diffusion.flux - previous_flux) / dt
+        assert np.linalg.norm(balance - source) / np.linalg.norm(source) < 1e-12
+
     def test_transient_preserves_critical_flux_bdf1(self):
         """
         Starting from the exact fundamental-mode flux of a k=1 system, one
         BDF-1 step must return the same flux to within 0.01 %.
 
         Exact derivation (k=1, β=0, no precursors, old_flux = φ_crit):
-            [A + γ/v] φ_new = F·φ_crit + (γ/v)·φ_crit
-                            = A·φ_crit   + (γ/v)·φ_crit    ← because F·φ = A·φ at k=1
+            [A + γ/v - F] φ_new = (γ/v)·φ_crit
+        Since (A - F)·φ_crit = 0,
                             = [A + γ/v]·φ_crit
         so φ_new = φ_crit exactly (to floating-point precision).
 
@@ -477,7 +497,14 @@ class TestTransient:
         phi_ss, k = _ss_flux_and_keff(n, L, fast_xs, th_xs)
         assert k > 1.0, "Expected supercritical XS for this test"
 
-        phi_tr = _run_one_transient_step(phi_ss, fast_xs, th_xs, n, L, "bdf1", dt=0.01)
+        # Resolve prompt growth. Backward Euler has a pole at dt = 1/growth_rate.
+        diffusion, _ = _make_diffusion(n, L, beta=0.0, fast_xs=fast_xs, th_xs=th_xs)
+        spatial, _, _ = diffusion.set_up_matrix(implicit_fission=True)
+        mass = np.repeat([L / n / fast_xs.velocity, L / n / th_xs.velocity], n)
+        growth_rate = np.linalg.eigvals(-spatial / mass[:, None]).real.max()
+        assert growth_rate > 0
+        dt = 0.25 / growth_rate
+        phi_tr = _run_one_transient_step(phi_ss, fast_xs, th_xs, n, L, "bdf1", dt=dt)
 
         assert phi_tr.sum() > phi_ss.sum(), (
             "Supercritical transient should increase total flux"

@@ -42,7 +42,6 @@ class Diffusion(NeutronicsStrategy):
         self.solver_strategy = None
         self.normalization_factor = 1.0
         self.flux = np.ones(2 * self._ncell) * 1e8
-        self.tolerance = 1e-8
         self.max_iterations = 500
 
     def set_core_nodes(self, core_nodes):
@@ -219,10 +218,11 @@ class Diffusion(NeutronicsStrategy):
     def harmonic_mean(x, y):
         return 2 * x * y / (x + y)
 
-    def set_up_matrix(self, k=1.0):
-        return self._assemble_matrix(k)
+    def set_up_matrix(self, k=1.0, *, implicit_fission=False):
+        return self._assemble_matrix(k, implicit_fission=implicit_fission)
 
-    def _assemble_matrix(self, k=1.0, *, xs_values=None, total_fission=False):
+    def _assemble_matrix(self, k=1.0, *, xs_values=None, total_fission=False,
+                         implicit_fission=False):
         # Calibration and runtime share the complete spatial discretization.
         def get_xs(node):
             return (xs_values[self.core.axial_index[node.index]]
@@ -263,16 +263,6 @@ class Diffusion(NeutronicsStrategy):
         )
         matrix_a[self._ncell, self._ncell + 1] = -d_up_th / node.length
         matrix_a[self._ncell, 0] = -current_xs.fast.s_out * node.length
-        vector_b[0] = (
-            (1 - beta) * current_xs.fast.nu_f * self.flux[0] * node.length / k
-        )
-        vector_b[0] += (
-            (1 - beta)
-            * current_xs.th.nu_f
-            * self.flux[self._ncell]
-            * node.length
-            / k
-        )
         vector_f[0] = current_xs.fast.nu_f * node.length * (1 - beta)
         vector_f[self._ncell] = current_xs.th.nu_f * node.length * (1 - beta)
         vector_b[0] += get_source(node) *  (node.length/node.volume) / k
@@ -312,20 +302,6 @@ class Diffusion(NeutronicsStrategy):
                 -current_xs.fast.s_out * node.length
             )
 
-            vector_b[row_fast] = (
-                (1 - beta)
-                * current_xs.fast.nu_f
-                * self.flux[row_fast]
-                * node.length
-                / k
-            )
-            vector_b[row_fast] += (
-                (1 - beta)
-                * current_xs.th.nu_f
-                * self.flux[row_thermal]
-                * node.length
-                / k
-            )
             vector_b[row_fast] += get_source(node) * (node.length/node.volume) / k
             vector_f[row_fast] = current_xs.fast.nu_f * node.length * (1 - beta)
             vector_f[row_thermal] = current_xs.th.nu_f * node.length * (1 - beta)
@@ -359,20 +335,6 @@ class Diffusion(NeutronicsStrategy):
         )
         matrix_a[row_thermal, cell_index_thermal - 1] = -d_down_th / node.length
         matrix_a[row_thermal, cell_index_fast] = -current_xs.fast.s_out * node.length
-        vector_b[cell_index_fast] = (
-            (1 - beta)
-            * current_xs.fast.nu_f
-            * self.flux[cell_index_fast]
-            * node.length
-            / k
-        )
-        vector_b[cell_index_fast] += (
-            (1 - beta)
-            * current_xs.th.nu_f
-            * self.flux[cell_index_thermal]
-            * node.length
-            / k
-        )
         vector_b[cell_index_fast] += get_source(node) * (node.length/node.volume) / k
         vector_f[cell_index_fast] = (
             current_xs.fast.nu_f * node.length * (1 - beta)
@@ -380,6 +342,15 @@ class Diffusion(NeutronicsStrategy):
         vector_f[cell_index_thermal] = (
             current_xs.th.nu_f * node.length * (1 - beta)
         )
+        # Both energy groups produce prompt neutrons in the fast group.
+        fast_fission, thermal_fission = np.split(vector_f, 2)
+        if implicit_fission:
+            rows = np.arange(self._ncell)
+            matrix_a[rows, rows] -= fast_fission / k
+            matrix_a[rows, rows + self._ncell] -= thermal_fission / k
+        else:
+            fast_flux, thermal_flux = np.split(self.flux, 2)
+            vector_b[:self._ncell] += (fast_fission * fast_flux + thermal_fission * thermal_flux) / k
         return matrix_a, vector_b, vector_f
 
     def update_power(self):
@@ -456,7 +427,6 @@ class DiffusionTransientStrategy(DiffusionSolverStrategy):
 
     def __init__(self, diffusion_strategy, dt, scheme):
         self._diffusion = diffusion_strategy
-        self._relax = 0.55
         self._dt = dt
         self._order = int(scheme[-1])
         #TODO: order should maybe be set to 2 or possibly set to theta method
@@ -467,54 +437,34 @@ class DiffusionTransientStrategy(DiffusionSolverStrategy):
         for i in range(self._order):
             self._old_flux[i] = self._diffusion.flux
 
-    def update_old_variable_array(self):
-        self._old_flux = np.roll(self._old_flux, 1, axis=0)
-        self._old_flux[0] = self._diffusion.flux
-
     def solve(self):
-        self.update_old_variable_array()
+        old_flux = np.roll(self._old_flux, 1, axis=0)
+        old_flux[0] = self._diffusion.flux
         gamma = self.gamma_vector[self._order - 1] / self._dt
         coefficient_vector = (
             self.coefficient_matrix[self._order - 1][: self._order] * gamma
         )
+        # Temperature, cross sections, and the supplied precursor source are fixed
+        # during this substep, so the implicit BDF equations are linear in flux.
+        matrix_a, vector_b, vector_f = self._diffusion.set_up_matrix(
+            k=self._diffusion.k_eff, implicit_fission=True
+        )
+        history_source = old_flux.T @ coefficient_vector
+        for index, node in enumerate(self._diffusion._axial_nodes):
+            current_xs = self._diffusion.get_xs(node)
+            thermal_index = index + self._diffusion._ncell
+            fast_mass = node.length / current_xs.fast.velocity
+            thermal_mass = node.length / current_xs.th.velocity
+            matrix_a[index, index] += gamma * fast_mass
+            matrix_a[thermal_index, thermal_index] += gamma * thermal_mass
+            vector_b[index] += history_source[index] * fast_mass
+            vector_b[thermal_index] += history_source[thermal_index] * thermal_mass
 
-        for i in range(self._diffusion.max_iterations):
-            matrix_a, vector_b, vector_f = self._diffusion.set_up_matrix(
-                k=self._diffusion.k_eff
-            )
-
-            for index, node in enumerate(self._diffusion._axial_nodes):
-                current_xs = self._diffusion.get_xs(node)
-                vector_b[index] += (
-                    node.length
-                    * (self._old_flux.T[index] @ coefficient_vector)
-                    / current_xs.fast.velocity
-                )
-                matrix_a[index, index] += (
-                    node.length * gamma / current_xs.fast.velocity
-                )
-                vector_b[index + self._diffusion._ncell] += (
-                    node.length
-                    * (
-                        self._old_flux.T[index + self._diffusion._ncell]
-                        @ coefficient_vector
-                    )
-                    / current_xs.th.velocity
-                )
-                matrix_a[
-                    index + self._diffusion._ncell, index + self._diffusion._ncell
-                ] += (node.length * gamma / current_xs.th.velocity)
-
-            new = np.linalg.solve(matrix_a, vector_b)
-            diff = np.linalg.norm(self._diffusion.flux - new)/np.linalg.norm(new)
-            self._diffusion.flux = self._relax * self._diffusion.flux + (1 - self._relax) * new
-            if diff < self._diffusion.tolerance:
-                print(f"Converged after {i} iterations with diff = {diff}")
-                f_new = (
-                                vector_f @ self._diffusion.flux + self._diffusion.total_precursor_sum()
-                            )
-                print(f"Delayed Neutron fraction: {self._diffusion.total_precursor_sum() / f_new}")
-                break
-            elif i == self._diffusion.max_iterations - 1:
-                print(f"Did not converge after {i} iterations with diff = {diff}")
+        flux = np.linalg.solve(matrix_a, vector_b)
+        self._diffusion.flux = flux
+        self._old_flux = old_flux
+        delayed = self._diffusion.total_precursor_sum()
+        total = vector_f @ flux + delayed
+        if total > 0:
+            print(f"Delayed Neutron fraction: {delayed / total}")
 
